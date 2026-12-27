@@ -157,6 +157,9 @@ def make_request_chunks_dep(options: TusRouterOptions):
         request: Request,
         uuid: str = Path(...),
         post_request: bool = False,
+        # Must stay first: FastAPI resolves dependencies in declaration order,
+        # and the body below is persisted while this dependency runs.
+        _=Depends(options.auth),
         file_dep: Callable[[dict], None] = Depends(options.file_dep),
     ) -> Optional[bool]:
         if getattr(options, "storage", None) is not None:
