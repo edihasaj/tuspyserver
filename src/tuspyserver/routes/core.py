@@ -188,10 +188,12 @@ def core_routes(router, options):
         upload_length: int = Header(None),
         content_type: str = Header(None),
         tus_resumable: str = Header(None),
-        _=Depends(request_chunks_dep),
-        __=Depends(options.auth),
+        _=Depends(options.auth),
         on_complete: Callable[[str, dict], None] = Depends(options.upload_complete_dep),
         file_dep: Callable[[dict], None] = Depends(options.file_dep),
+        # Writes the body to storage, so it must come after every dependency
+        # that can reject the request.
+        __=Depends(request_chunks_dep),
     ) -> Response:
         # Validate Tus-Resumable header version
         if tus_resumable is None or tus_resumable != options.tus_version:
