@@ -18,11 +18,17 @@ dependencies = [
 s3 = ["boto3>=1.26"]
 
 [build-system]
-requires = ["uv_build>=0.6,<0.13"]
+requires = ["uv_build>=0.6,<0.14"]
 build-backend = "uv_build"
 
 
 [tool.uv.workspace]
 members = [
     "example",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
 ]
