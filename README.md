@@ -420,15 +420,20 @@ The proposed contribution of tuspyserver to the tus organization is tracked in
 You need [`uv`](https://docs.astral.sh/uv/) to develop the project. The project is setup as a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/)
 where the root is the [library](https://docs.astral.sh/uv/concepts/projects/init/#libraries) and the example directory is an [unpackaged app](https://docs.astral.sh/uv/concepts/projects/init/#applications)
 
+Run the tests with `uv run pytest`. The S3 storage tests are skipped unless
+credentials are configured. Every pull request runs the same tests on Python
+3.12 and 3.13.
+
 ### Releasing
 
 Releases are fully automated. Every push to `main` runs
 [`.github/workflows/publish.yml`](.github/workflows/publish.yml), which:
 
-1. Computes the next version — takes the higher of the `pyproject.toml` version
+1. Runs the test suite. Nothing is published if a test fails.
+2. Computes the next version — takes the higher of the `pyproject.toml` version
    and the latest release on PyPI, then walks up to the first unused patch. PyPI
    is the source of truth for what has already shipped.
-2. Sets that version, builds, and publishes to PyPI using the `PYPI_API_TOKEN`
+3. Sets that version, builds, and publishes to PyPI using the `PYPI_API_TOKEN`
    repository secret.
 
 So to ship a patch release, just merge to `main` — no manual version bump
