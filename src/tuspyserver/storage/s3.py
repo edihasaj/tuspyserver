@@ -23,8 +23,8 @@ Two things follow. A PATCH does not have to list the parts already stored,
 which gets slower with every part. And a retried PATCH overwrites the parts of
 the failed attempt instead of adding a second copy of them.
 
-boto3 is synchronous, so every call is dispatched with ``asyncio.to_thread``
-to keep the event loop free.
+boto3 is synchronous, so every call runs in a thread to keep the event loop
+free. Parts have their own threads; everything else uses ``asyncio.to_thread``.
 """
 
 from __future__ import annotations
@@ -307,6 +307,9 @@ class S3Storage(TusStorage):
                 raise
             await self._forget_multipart(uid)
             return None
+        # A PATCH that failed can leave parts behind after one that is missing.
+        parts.sort(key=lambda p: p["PartNumber"])
+        parts = [p for i, p in enumerate(parts, 1) if p["PartNumber"] == i]
         in_parts = sum(p["Size"] for p in parts)
         found = await self._get_with_metadata(self._part_key(uid))
         if found is None:
@@ -352,13 +355,14 @@ class S3Storage(TusStorage):
             # The bytes before ``offset`` are not where they should be. That is
             # fine if an earlier attempt at this very PATCH stored everything
             # and only failed to say so; anything else must not be papered over.
-            if await self.size(uid) == end:
+            if await self._holds(uid, multipart, end):
                 return
             raise TusStorageError(
                 f"upload {uid}: stored data does not end at offset {offset}"
             )
         number, part_size, tail = placed
-        buf = tail + pending if tail else pending
+        pending[:0] = tail
+        buf = memoryview(pending)
 
         # Emit as many full-size parts as the buffer allows; whatever is left
         # is below the S3 minimum and has to wait for more bytes.
@@ -392,8 +396,9 @@ class S3Storage(TusStorage):
                     failed = True
                     raise
 
-        # Wait for every write, also after a failure: one still running when
-        # the lock is released would race with the client's retry.
+        # Wait for every write, also after a failure, so that none is still
+        # running when the client retries. Only cancelling the request can leave
+        # some behind. Those are harmless: a retry writes the same bytes.
         results = await asyncio.gather(
             *(write(i) for i in range(full)), return_exceptions=True
         )
@@ -408,6 +413,24 @@ class S3Storage(TusStorage):
             )
         elif tail:
             await self._delete_key(self._part_key(uid))
+
+    async def _holds(
+        self, uid: str, multipart: Optional[_Multipart], end: int
+    ) -> bool:
+        """Whether every byte before ``end`` is stored.
+
+        ``size`` cannot tell: parts left behind by a failed PATCH can lie past
+        ``end``.
+        """
+        if multipart is None or multipart.part_size is None:
+            return await self.size(uid) == end
+        full, parked = divmod(end, multipart.part_size)
+        stored = await self._stored(uid, multipart)
+        if stored is None:
+            return await self._object_size(uid) == end
+        if len(stored[0]) < full:
+            return False
+        return not parked or await self._tail(uid, end, parked) is not None
 
     async def _place(
         self, uid: str, multipart: _Multipart, offset: int

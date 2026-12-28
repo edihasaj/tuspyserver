@@ -494,3 +494,35 @@ def test_older_uploads_never_get_a_gap():
     assert s3.peak == 1
     assert server.upload(uid, payload, 4 * PART) == []
     assert s3.objects[f"tus/{uid}"][0] == payload
+
+
+@pytest.mark.parametrize("bad", [3, 5])
+@pytest.mark.parametrize("then", ["same", "longer"])
+def test_leftover_parts_never_pass_for_stored_bytes(bad, then):
+    """Parts of a failed PATCH stay behind, some of them after a gap.
+
+    The next PATCH is stored but not recorded, so its retry has to find out
+    whether its bytes are there. Counting the leftovers gets that wrong.
+    """
+    s3 = SlowS3()
+    server = Server(S3Storage("bucket", s3))
+    payload = os.urandom(30 * MiB)
+    uid = server.create(len(payload))
+
+    def patch(start, end):
+        return server.patch(uid, start * MiB, payload[start * MiB : end * MiB])
+
+    assert patch(0, 7).status_code == 204
+    s3.fail = ("upload_part", "", bad)
+    assert patch(7, 30).status_code == 503
+    s3.fail = ("put_object", ".info", None)
+    assert patch(7, 10).status_code == 503
+
+    if then == "longer":
+        r = patch(7, 25)
+        assert r.status_code == 503, "part 3 or 5 was never stored"
+        assert server.offset(uid) == 7 * MiB
+    assert patch(7, 10).status_code == 204
+    assert server.upload(uid, payload, 4 * PART) == []
+    assert s3.objects[f"tus/{uid}"][0] == payload
+    assert len(server.completed) == 1
