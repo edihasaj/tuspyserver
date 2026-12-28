@@ -318,6 +318,15 @@ capped at 10,000 parts, so the largest uploadable file is
 `part_size * 10_000` — about 48.8 GiB at the default. Uploads already in
 progress keep the part size they started with, so it is safe to change.
 
+**Speed.** A client sends the chunks of one upload one after the other, and
+every write to S3 takes a while however small it is. If uploads are slower than
+the connection allows, send larger chunks: the parts of one PATCH are written at
+the same time, `upload_concurrency` of them (default 4). With 5 MiB parts, a
+20 MiB chunk takes about as long as a 5 MiB one. Keep chunks small for clients
+on unreliable connections, because a dropped connection can lose a whole chunk.
+Set `max_pool_connections` on your client to cover the parts you expect to write
+at once; boto3 defaults to 10.
+
 **Failed writes.** If S3 rejects a write after your client's own retries, the
 PATCH answers `503` and the offset stays where it was; tus clients send those
 bytes again. The upload is only sealed, and `on_upload_complete` only called,

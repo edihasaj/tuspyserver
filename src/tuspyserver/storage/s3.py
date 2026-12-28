@@ -33,6 +33,7 @@ import asyncio
 import contextlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict, defaultdict
 from typing import Any, AsyncContextManager, Callable, Dict, List, NamedTuple, Optional, Tuple
 
@@ -51,6 +52,10 @@ S3_MAX_PARTS = 10_000
 #: by older versions have neither.
 _META_PART_SIZE = "tus-part-size"
 _META_END_OFFSET = "tus-end-offset"
+
+#: Threads per ``S3Storage`` for writing parts, all uploads together. Separate
+#: from the default executor, which is small and shared with the application.
+_PART_THREADS = 32
 
 #: Uploads whose multipart id is remembered between ``exists`` and ``commit``.
 _MAX_REMEMBERED = 1024
@@ -83,6 +88,10 @@ class S3Storage(TusStorage):
         least ``S3_MIN_PART_SIZE``. Larger means fewer requests but more
         memory held per in-flight upload. Uploads already in progress keep the
         size they were created with.
+    :param upload_concurrency: parts of one PATCH written at the same time.
+        Only matters for PATCHes larger than ``part_size``. A write to an
+        object store mostly waits, so this makes large chunks faster. Give the
+        client a ``max_pool_connections`` to match.
     :param lock_factory: optional ``uid -> async context manager`` providing a
         cross-process lock. Without one, PATCHes are serialized only within
         this process, which is not enough when several replicas can receive
@@ -96,7 +105,10 @@ class S3Storage(TusStorage):
         prefix: str = "tus/",
         part_size: int = S3_MIN_PART_SIZE,
         lock_factory: Optional[Callable[[str], AsyncContextManager[None]]] = None,
+        upload_concurrency: int = 4,
     ) -> None:
+        if upload_concurrency < 1:
+            raise ValueError("upload_concurrency must be at least 1")
         if part_size < S3_MIN_PART_SIZE:
             raise ValueError(
                 f"part_size must be >= {S3_MIN_PART_SIZE} bytes (S3 minimum); got {part_size}"
@@ -106,6 +118,8 @@ class S3Storage(TusStorage):
         self.prefix = prefix
         self.part_size = part_size
         self._lock_factory = lock_factory
+        self.upload_concurrency = upload_concurrency
+        self._part_threads = ThreadPoolExecutor(_PART_THREADS, "tus-s3-part")
         # Bytes received during the current PATCH, not yet flushed to S3.
         self._pending: Dict[str, bytearray] = defaultdict(bytearray)
         self._locks: Dict[str, asyncio.Lock] = {}
@@ -180,7 +194,8 @@ class S3Storage(TusStorage):
     async def _upload_part(
         self, uid: str, upload_id: str, number: int, body: bytes
     ) -> Dict:
-        resp = await asyncio.to_thread(
+        resp = await asyncio.get_running_loop().run_in_executor(
+            self._part_threads,
             lambda: self.client.upload_part(
                 Bucket=self.bucket,
                 Key=self._key(uid),
@@ -315,7 +330,7 @@ class S3Storage(TusStorage):
         await self.commit(uid, await self.size(uid))
 
     async def commit(self, uid: str, offset: int) -> None:
-        pending = bytes(self._pending.pop(uid, b""))
+        pending = self._pending.pop(uid, None)
         if not pending:
             return
         end = offset + len(pending)
@@ -327,7 +342,7 @@ class S3Storage(TusStorage):
                 raise
             await self._forget_multipart(uid)
 
-    async def _store(self, uid: str, offset: int, pending: bytes) -> None:
+    async def _store(self, uid: str, offset: int, pending: bytearray) -> None:
         end = offset + len(pending)
 
         # Usually still known from the ``exists`` check of this same request.
@@ -343,24 +358,50 @@ class S3Storage(TusStorage):
                 f"upload {uid}: stored data does not end at offset {offset}"
             )
         number, part_size, tail = placed
-        buf = tail + pending
+        buf = tail + pending if tail else pending
 
         # Emit as many full-size parts as the buffer allows; whatever is left
         # is below the S3 minimum and has to wait for more bytes.
-        position = 0
-        while len(buf) - position >= part_size:
-            if number > S3_MAX_PARTS:
-                raise TusStorageError(
-                    f"upload {uid} exceeds the {S3_MAX_PARTS}-part S3 limit at "
-                    f"part_size={part_size}; raise part_size"
-                )
-            await self._upload_part(
-                uid, multipart.upload_id, number, buf[position : position + part_size]
+        full = len(buf) // part_size
+        if number + full - 1 > S3_MAX_PARTS:
+            raise TusStorageError(
+                f"upload {uid} exceeds the {S3_MAX_PARTS}-part S3 limit at "
+                f"part_size={part_size}; raise part_size"
             )
-            position += part_size
-            number += 1
+        # Without a recorded part size the next number comes from the parts
+        # already there, so those must never have a gap.
+        slots = asyncio.Semaphore(
+            self.upload_concurrency if multipart.part_size is not None else 1
+        )
+        failed = False
 
-        remainder = buf[position:]
+        async def write(index: int) -> None:
+            nonlocal failed
+            async with slots:
+                if failed:
+                    return
+                start = index * part_size
+                # Copied only now, so at most ``upload_concurrency`` parts are
+                # in memory on top of the chunk itself.
+                body = bytes(buf[start : start + part_size])
+                try:
+                    await self._upload_part(
+                        uid, multipart.upload_id, number + index, body
+                    )
+                except Exception:
+                    failed = True
+                    raise
+
+        # Wait for every write, also after a failure: one still running when
+        # the lock is released would race with the client's retry.
+        results = await asyncio.gather(
+            *(write(i) for i in range(full)), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+        remainder = bytes(buf[full * part_size :])
         if remainder:
             await self._put(
                 self._part_key(uid), remainder, {_META_END_OFFSET: str(end)}
