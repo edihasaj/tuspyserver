@@ -4,6 +4,8 @@ import asyncio
 import base64
 import io
 import os
+import threading
+import time
 from collections import Counter
 
 import pytest
@@ -426,3 +428,101 @@ def test_local_storage_retry_after_partial_write(tmp_path, monkeypatch):
     assert server.offset(uid) == 5
     assert server.patch(uid, 5, b"56789").status_code == 204
     assert (tmp_path / uid).read_bytes() == b"0123456789"
+
+
+class SlowS3(FakeS3):
+    """Every part takes a while; remembers how many were written at once."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+        self.running = self.peak = 0
+
+    def upload_part(self, **kwargs):
+        with self.lock:
+            self.running += 1
+            self.peak = max(self.peak, self.running)
+        try:
+            time.sleep(0.05)
+            return super().upload_part(**kwargs)
+        finally:
+            with self.lock:
+                self.running -= 1
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_parts_of_one_patch_are_written_together(concurrency):
+    s3 = SlowS3()
+    server = Server(S3Storage("bucket", s3, upload_concurrency=concurrency))
+    payload = os.urandom(8 * PART + 3)
+    uid = server.create(len(payload))
+
+    assert server.patch(uid, 0, payload).status_code == 204
+
+    assert s3.peak == concurrency
+    assert s3.objects[f"tus/{uid}"][0] == payload
+
+
+@pytest.mark.parametrize("bad", [1, 2, 3, 4])
+@pytest.mark.parametrize("retry", [4 * PART, PART, 2 * MiB])
+def test_gap_left_by_a_failed_part_is_filled(bad, retry):
+    """One part fails while its neighbours succeed, then the client resumes."""
+    s3 = SlowS3()
+    server = Server(S3Storage("bucket", s3))
+    payload = os.urandom(6 * PART + 17)
+    uid = server.create(len(payload))
+    s3.fail = ("upload_part", "", bad)
+
+    assert server.patch(uid, 0, payload[: 4 * PART]).status_code == 503
+    assert s3.running == 0, "a write outlived the request"
+    assert server.offset(uid) == 0
+    assert server.upload(uid, payload, retry) == []
+
+    assert s3.objects[f"tus/{uid}"][0] == payload
+    assert len(server.completed) == 1
+
+
+def test_older_uploads_never_get_a_gap():
+    """Their next part number is derived from the parts already stored."""
+    s3 = SlowS3()
+    server = Server(S3Storage("bucket", s3))
+    payload = os.urandom(5 * PART)
+    uid = server.create(len(payload))
+    s3.objects[f"tus/{uid}.mpu"] = (s3.objects[f"tus/{uid}.mpu"][0], {})
+
+    assert server.patch(uid, 0, payload[: 4 * PART]).status_code == 204
+    assert s3.peak == 1
+    assert server.upload(uid, payload, 4 * PART) == []
+    assert s3.objects[f"tus/{uid}"][0] == payload
+
+
+@pytest.mark.parametrize("bad", [3, 5])
+@pytest.mark.parametrize("then", ["same", "longer"])
+def test_leftover_parts_never_pass_for_stored_bytes(bad, then):
+    """Parts of a failed PATCH stay behind, some of them after a gap.
+
+    The next PATCH is stored but not recorded, so its retry has to find out
+    whether its bytes are there. Counting the leftovers gets that wrong.
+    """
+    s3 = SlowS3()
+    server = Server(S3Storage("bucket", s3))
+    payload = os.urandom(30 * MiB)
+    uid = server.create(len(payload))
+
+    def patch(start, end):
+        return server.patch(uid, start * MiB, payload[start * MiB : end * MiB])
+
+    assert patch(0, 7).status_code == 204
+    s3.fail = ("upload_part", "", bad)
+    assert patch(7, 30).status_code == 503
+    s3.fail = ("put_object", ".info", None)
+    assert patch(7, 10).status_code == 503
+
+    if then == "longer":
+        r = patch(7, 25)
+        assert r.status_code == 503, "part 3 or 5 was never stored"
+        assert server.offset(uid) == 7 * MiB
+    assert patch(7, 10).status_code == 204
+    assert server.upload(uid, payload, 4 * PART) == []
+    assert s3.objects[f"tus/{uid}"][0] == payload
+    assert len(server.completed) == 1
