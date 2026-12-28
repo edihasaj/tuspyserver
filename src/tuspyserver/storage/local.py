@@ -21,7 +21,7 @@ from typing import Dict, List, Optional
 
 from tuspyserver.file import _validate_uid_within_dir
 from tuspyserver.lock import acquire_upload_lock
-from tuspyserver.storage import TusStorage
+from tuspyserver.storage import TusStorage, TusStorageError
 
 
 class LocalFileStorage(TusStorage):
@@ -65,7 +65,13 @@ class LocalFileStorage(TusStorage):
     async def append(self, uid: str, chunk: bytes) -> None:
         self._pending[uid].extend(chunk)
 
+    async def discard(self, uid: str) -> None:
+        self._pending.pop(uid, None)
+
     async def flush(self, uid: str) -> None:
+        await self.commit(uid, await self.size(uid))
+
+    async def commit(self, uid: str, offset: int) -> None:
         pending = bytes(self._pending.pop(uid, b""))
         if not pending:
             return
@@ -73,6 +79,12 @@ class LocalFileStorage(TusStorage):
         def _do() -> None:
             self._ensure_dir()
             with open(self._path(uid), "ab") as f:
+                if f.tell() < offset:
+                    raise TusStorageError(
+                        f"upload {uid} is shorter than its offset {offset}"
+                    )
+                # Drop what an earlier attempt wrote before it failed.
+                f.truncate(offset)
                 f.write(pending)
                 f.flush()
                 os.fsync(f.fileno())

@@ -303,9 +303,10 @@ You pass the client in, so credentials, endpoints and retry policy stay under
 your control and an existing client can be reused.
 
 **Chunk sizes.** S3 requires every part except the last to be at least 5 MiB.
-tus lets a client PATCH any size it likes, so anything smaller is parked in a
-`.part` object and prepended to the next PATCH. That is correct but costs an
-extra round trip per chunk, so prefer a client chunk size of 5 MiB or more:
+tus lets a client PATCH any size it likes, so bytes that do not fill a part are
+parked in a `.part` object and prepended to the next PATCH. That is correct but
+costs extra round trips per chunk, so prefer a client chunk size that is a
+multiple of `part_size`:
 
 ```js
 // tus-js-client / Uppy — note MiB, not MB: 5 * 1000 * 1000 is below the limit
@@ -314,7 +315,13 @@ new tus.Upload(file, { chunkSize: 5 * 1024 * 1024 })
 
 `part_size` (default 5 MiB) sets the flush threshold. A multipart upload is
 capped at 10,000 parts, so the largest uploadable file is
-`part_size * 10_000` — 50 GiB at the default.
+`part_size * 10_000` — about 48.8 GiB at the default. Uploads already in
+progress keep the part size they started with, so it is safe to change.
+
+**Failed writes.** If S3 rejects a write after your client's own retries, the
+PATCH answers `503` and the offset stays where it was; tus clients send those
+bytes again. The upload is only sealed, and `on_upload_complete` only called,
+once the stored size equals the declared `Upload-Length`.
 
 **`on_upload_complete` receives a location, not a path.** With `S3Storage` it
 is `s3://<bucket>/<key>`, so a hook must not assume it can `open()` the value.

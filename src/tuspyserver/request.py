@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import datetime
+import logging
 import os
 import typing
 from typing import Callable, Optional
@@ -17,6 +18,7 @@ from starlette.requests import ClientDisconnect
 from tuspyserver.file import TusUploadFile
 from tuspyserver.lock import LockTimeoutError, acquire_upload_lock
 
+logger = logging.getLogger(__name__)
 
 
 def _expires_datetime(info) -> Optional[datetime.datetime]:
@@ -41,7 +43,7 @@ def _expires_datetime(info) -> Optional[datetime.datetime]:
 
 
 async def _storage_request_chunks(
-    request: Request, uuid: str, options: TusRouterOptions, post_request: bool
+    request: Request, uuid: str, options: TusRouterOptions
 ) -> bool:
     """PATCH body handler for the pluggable storage backends.
 
@@ -92,64 +94,76 @@ async def _storage_request_chunks(
         if info.offset != client_offset:
             raise HTTPException(status_code=409, detail="Offset mismatch")
 
+        if info.defer_length and request.headers.get("upload-length") is not None:
+            try:
+                info.size = int(request.headers["upload-length"])
+            except ValueError:
+                raise HTTPException(
+                    status_code=400, detail="Invalid Upload-Length header"
+                )
+            info.defer_length = False
+
         validated_offset = info.offset
         written = 0
-        has_chunks = False
+        disconnected = False
 
         try:
-            async for chunk in request.stream():
-                has_chunks = True
-                if not chunk:
-                    continue
-                new_offset = validated_offset + written
-                if info.size is not None and new_offset + len(chunk) > info.size:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Upload would exceed declared Upload-Length",
-                    )
-                if new_offset + len(chunk) > options.max_size:
-                    raise HTTPException(
-                        status_code=413, detail="Upload exceeds maximum allowed size"
-                    )
-                await storage.append(uuid, chunk)
-                written += len(chunk)
+            try:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    new_offset = validated_offset + written + len(chunk)
+                    if info.size is not None and new_offset > info.size:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Upload would exceed declared Upload-Length",
+                        )
+                    if new_offset > options.max_size:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Upload exceeds maximum allowed size",
+                        )
+                    await storage.append(uuid, chunk)
+                    written += len(chunk)
+            except ClientDisconnect:
+                # Keep what did arrive, so the client resumes from there.
+                disconnected = True
 
             # Durable before the offset is advertised, so a resume never asks
-            # to continue from bytes the backend does not actually hold.
-            await storage.flush(uuid)
+            # to continue from bytes the backend does not actually hold. The
+            # same goes for sealing: once the offset equals the length a client
+            # considers the upload done and never sends another PATCH.
+            await storage.commit(uuid, validated_offset)
             info.offset = validated_offset + written
+            if info.size == info.offset:
+                await storage.seal(uuid, info.size)
             info.upload_chunk_size = written
             info.upload_part += 1
             file.info = info
             await file.save()
-
         except HTTPException:
             raise
-        except ClientDisconnect:
-            await storage.flush(uuid)
-            info.offset = validated_offset + written
-            info.upload_chunk_size = written
-            info.upload_part += 1
-            file.info = info
-            await file.save()
-            return False
-        except Exception as exc:
-            info.error = str(exc)
-            info.offset = validated_offset + written
-            file.info = info
-            await file.save()
-            return False
+        except Exception:
+            # The saved offset has not moved, so the client can send these
+            # bytes again. Answering 204 here would lose them.
+            logger.exception(
+                "Storing %d bytes at offset %d of upload %s failed",
+                written,
+                validated_offset,
+                uuid,
+            )
+            raise HTTPException(
+                status_code=503, detail="Upload storage failed; retry this request"
+            )
+        finally:
+            await storage.discard(uuid)
 
-        if post_request and not has_chunks:
-            info.offset = validated_offset
-            info.upload_chunk_size = 0
-            info.upload_part += 1
-            file.info = info
-            await file.save()
+        # The route reuses this instead of reading the same state back.
+        request.state.tus_upload_file = file
     finally:
         await lock_cm.__aexit__(None, None, None)
 
-    return True
+    return not disconnected
 
 
 def make_request_chunks_dep(options: TusRouterOptions):
@@ -164,7 +178,7 @@ def make_request_chunks_dep(options: TusRouterOptions):
     ) -> Optional[bool]:
         if getattr(options, "storage", None) is not None:
             return await _storage_request_chunks(
-                request=request, uuid=uuid, options=options, post_request=post_request
+                request=request, uuid=uuid, options=options
             )
 
         # Create a copy of options to avoid mutating the original
