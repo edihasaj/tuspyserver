@@ -50,7 +50,10 @@ class TusStorage(abc.ABC):
 
     @abc.abstractmethod
     async def size(self, uid: str) -> int:
-        """Bytes durably accepted so far -- the tus ``Upload-Offset``."""
+        """Bytes durably accepted so far -- the tus ``Upload-Offset``.
+
+        Must be exact: an upload is only sealed if this equals its length.
+        """
 
     @abc.abstractmethod
     async def append(self, uid: str, chunk: bytes) -> None:
@@ -93,7 +96,10 @@ class TusStorage(abc.ABC):
 
     @abc.abstractmethod
     async def finalize(self, uid: str) -> None:
-        """Seal a fully-received upload. Called once, when offset == length.
+        """Seal a fully-received upload. Called when offset == length.
+
+        That is once per upload, unless recording the result failed and the
+        client repeats its last PATCH. So it must be safe to call again.
 
         For object stores this is where a multipart upload is completed. For
         the local backend it is a no-op.

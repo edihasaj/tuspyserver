@@ -48,7 +48,7 @@ S3_MAX_PARTS = 10_000
 
 #: Object metadata: the part size an upload was created with (on ``.mpu``) and
 #: the upload offset the parked bytes run up to (on ``.part``). Objects written
-#: before 4.4.5 have neither.
+#: by older versions have neither.
 _META_PART_SIZE = "tus-part-size"
 _META_END_OFFSET = "tus-end-offset"
 
@@ -191,20 +191,21 @@ class S3Storage(TusStorage):
         )
         return {"PartNumber": number, "ETag": resp["ETag"], "Size": len(body)}
 
-    async def _tail(self, uid: str, end: int) -> bytes:
-        """The parked bytes, or ``b""`` if they are not the ones ending at ``end``.
+    async def _tail(self, uid: str, offset: int, parked: int) -> Optional[bytes]:
+        """The ``parked`` bytes before ``offset``, ``None`` if they are gone.
 
-        A PATCH that failed halfway can leave a ``.part`` behind that belongs
-        to another offset. Using it would corrupt the upload.
+        A PATCH that failed halfway can leave a ``.part`` behind that runs past
+        ``offset`` or belongs elsewhere. Using it as is would corrupt the upload.
         """
         found = await self._get_with_metadata(self._part_key(uid))
         if found is None:
-            return b""
+            return None
         tail, metadata = found
         recorded = metadata.get(_META_END_OFFSET)
-        if recorded is not None and int(recorded) != end:
-            return b""
-        return tail
+        start = (int(recorded) if recorded else offset) - len(tail)
+        if start != offset - parked or len(tail) < parked:
+            return None
+        return tail[:parked]
 
     async def _parts(self, uid: str, upload_id: str) -> List[Dict]:
         """All parts uploaded so far. Slow for large uploads: S3 pages through
@@ -300,6 +301,17 @@ class S3Storage(TusStorage):
         if not pending:
             return
         end = offset + len(pending)
+        try:
+            await self._store(uid, offset, pending)
+        except Exception as exc:
+            # The process may have died right after S3 completed the upload,
+            # leaving an ``.mpu`` that points at nothing. All bytes are there.
+            if not _is_not_found(exc) or await self._object_size(uid) != end:
+                raise
+            await self._forget_multipart(uid)
+
+    async def _store(self, uid: str, offset: int, pending: bytes) -> None:
+        end = offset + len(pending)
 
         # Usually still known from the ``exists`` check of this same request.
         multipart = self._multiparts.get(uid) or await self._multipart(uid)
@@ -355,8 +367,8 @@ class S3Storage(TusStorage):
             return number, self.part_size, tail
 
         full_parts, parked = divmod(offset, multipart.part_size)
-        tail = await self._tail(uid, offset) if parked else b""
-        if len(tail) != parked:
+        tail = await self._tail(uid, offset, parked) if parked else b""
+        if tail is None:
             return None
         return full_parts + 1, multipart.part_size, tail
 
@@ -404,6 +416,9 @@ class S3Storage(TusStorage):
                 if await self._object_size(uid) != length:
                     raise
 
+        await self._forget_multipart(uid)
+
+    async def _forget_multipart(self, uid: str) -> None:
         await self._delete_key(self._part_key(uid))
         await self._delete_key(self._mpu_key(uid))
         self._multiparts.pop(uid, None)

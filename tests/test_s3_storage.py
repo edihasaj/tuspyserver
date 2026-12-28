@@ -258,6 +258,57 @@ def test_info_failure_on_every_chunk_boundary(s3, server):
     assert s3.objects[f"tus/{uid}"][0] == payload
 
 
+@pytest.mark.parametrize("retry", [1, MiB - 1, 2 * MiB, 9 * MiB])
+def test_retry_with_another_length(s3, server, retry):
+    """The bytes parked by the unrecorded attempt run past the offset."""
+    payload = os.urandom(12 * MiB)
+    uid = server.create(len(payload))
+    assert server.patch(uid, 0, payload[: 2 * MiB]).status_code == 204
+    s3.fail = ("put_object", ".info", None)
+    assert server.patch(uid, 2 * MiB, payload[2 * MiB : 3 * MiB]).status_code == 503
+
+    end = 2 * MiB + retry
+    assert server.patch(uid, 2 * MiB, payload[2 * MiB : end]).status_code == 204
+    assert server.upload(uid, payload, PART) == []
+    assert s3.objects[f"tus/{uid}"][0] == payload
+
+
+@pytest.mark.parametrize("part_left_behind", [True, False])
+@pytest.mark.parametrize("length", [2 * PART, 2 * PART + 17])
+def test_process_killed_right_after_completing(s3, server, length, part_left_behind):
+    """``.mpu`` still names a multipart upload that S3 has already completed."""
+    payload = os.urandom(length)
+    uid = server.create(length)
+    last = PART
+    assert server.patch(uid, 0, payload[:last]).status_code == 204
+    leftovers = {k: v for k, v in s3.objects.items() if k.endswith((".mpu", ".info"))}
+    assert server.patch(uid, last, payload[last:]).status_code == 204
+    s3.objects.update(leftovers)
+    if part_left_behind and length % PART:
+        s3.objects[f"tus/{uid}.part"] = (payload[2 * PART :], {"tus-end-offset": str(length)})
+    server.completed.clear()
+
+    assert server.offset(uid) == last
+    assert server.upload(uid, payload, length) == []
+    assert s3.objects[f"tus/{uid}"][0] == payload
+    assert server.completed == [f"s3://bucket/tus/{uid}"]
+    assert set(s3.objects) == {f"tus/{uid}", f"tus/{uid}.info"}
+
+
+def test_upload_is_finalized_once(s3):
+    finalized = []
+
+    class Counting(S3Storage):
+        async def finalize(self, uid):
+            finalized.append(uid)
+            await super().finalize(uid)
+
+    server = Server(Counting("bucket", s3))
+    uid = server.create(10)
+    assert server.patch(uid, 0, b"0123456789").status_code == 204
+    assert finalized == [uid]
+
+
 def test_missing_part_is_never_sealed(s3, server):
     payload = os.urandom(3 * PART)
     uid = server.create(len(payload))

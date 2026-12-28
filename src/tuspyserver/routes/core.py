@@ -261,9 +261,8 @@ def core_routes(router, options):
             await file.save()
 
         if file.info.size == file.info.offset:
-            # Seal the upload before any completion hook runs, so the hook
-            # observes a finished object rather than an open multipart upload.
-            await file.finalize()
+            # A storage backend has already sealed the upload by now, so the
+            # hook observes a finished object, not an open multipart upload.
             response.headers["Tus-Resumable"] = options.tus_version
             response.headers["Upload-Offset"] = str(
                 str(file.info.offset) if file.info.offset > 0 else str(content_length)
