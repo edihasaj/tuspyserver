@@ -219,8 +219,11 @@ def core_routes(router, options):
         if isinstance(result, dict):
             file_options.files_dir = result.get("files_dir", options.files_dir)
         
-        # init file handle
-        file = await TusUploadFile.open(uid=uuid, options=file_options)
+        # init file handle, unless storing the body already did
+        file = getattr(request.state, "tus_upload_file", None)
+        reused = file is not None
+        if not reused:
+            file = await TusUploadFile.open(uid=uuid, options=file_options)
         # check if the upload ID is valid and file exists with valid info
         if not file.exists or file.info is None or uuid != file.uid:
             raise HTTPException(status_code=404)
@@ -239,6 +242,7 @@ def core_routes(router, options):
 
         # init copy of params to update
         new_params = file.info
+        changed = not reused
 
         # Handle deferred length according to TUS protocol
         if file.info.defer_length and upload_length is not None:
@@ -249,15 +253,16 @@ def core_routes(router, options):
         if not file.info.expires:
             date_expiry = datetime.now() + timedelta(days=options.days_to_keep)
             new_params.expires = _format_rfc7231_date(date_expiry)
+            changed = True
 
         # save param changes
-        file.info = new_params
-        await file.save()
+        if changed:
+            file.info = new_params
+            await file.save()
 
         if file.info.size == file.info.offset:
-            # Seal the upload before any completion hook runs, so the hook
-            # observes a finished object rather than an open multipart upload.
-            await file.finalize()
+            # A storage backend has already sealed the upload by now, so the
+            # hook observes a finished object, not an open multipart upload.
             response.headers["Tus-Resumable"] = options.tus_version
             response.headers["Upload-Offset"] = str(
                 str(file.info.offset) if file.info.offset > 0 else str(content_length)

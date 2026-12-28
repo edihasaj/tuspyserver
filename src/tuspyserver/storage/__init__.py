@@ -17,6 +17,10 @@ import abc
 from typing import AsyncIterator, Dict, List, Optional
 
 
+class TusStorageError(Exception):
+    """What is stored does not match what the upload claims to hold."""
+
+
 class TusStorage(abc.ABC):
     """Backend contract for persisting tus upload data and metadata.
 
@@ -46,7 +50,10 @@ class TusStorage(abc.ABC):
 
     @abc.abstractmethod
     async def size(self, uid: str) -> int:
-        """Bytes durably accepted so far -- the tus ``Upload-Offset``."""
+        """Bytes durably accepted so far -- the tus ``Upload-Offset``.
+
+        Must be exact: an upload is only sealed if this equals its length.
+        """
 
     @abc.abstractmethod
     async def append(self, uid: str, chunk: bytes) -> None:
@@ -61,9 +68,38 @@ class TusStorage(abc.ABC):
         ``size``. Called at the end of each PATCH, before the info sidecar is
         updated, so a resumed upload always sees a truthful offset."""
 
+    async def commit(self, uid: str, offset: int) -> None:
+        """``flush``, told where the pending bytes start.
+
+        The routes call this one. A backend that can use ``offset`` to make a
+        retried PATCH idempotent, or to skip looking its own size up, should
+        override it. It must raise if the bytes did not become durable: the
+        client is then told to retry instead of moving on.
+        """
+        await self.flush(uid)
+
+    async def discard(self, uid: str) -> None:
+        """Forget bytes passed to ``append`` but never committed.
+
+        Called after every PATCH, so an aborted one cannot leak its bytes into
+        the next. A backend that buffers in ``append`` should override it.
+        """
+
+    async def seal(self, uid: str, length: int) -> None:
+        """``finalize``, refusing to seal an upload that is missing bytes."""
+        stored = await self.size(uid)
+        if stored != length:
+            raise TusStorageError(
+                f"upload {uid} holds {stored} bytes but declared {length}"
+            )
+        await self.finalize(uid)
+
     @abc.abstractmethod
     async def finalize(self, uid: str) -> None:
-        """Seal a fully-received upload. Called once, when offset == length.
+        """Seal a fully-received upload. Called when offset == length.
+
+        That is once per upload, unless recording the result failed and the
+        client repeats its last PATCH. So it must be safe to call again.
 
         For object stores this is where a multipart upload is completed. For
         the local backend it is a no-op.
@@ -109,4 +145,4 @@ class TusStorage(abc.ABC):
         """
 
 
-__all__ = ["TusStorage"]
+__all__ = ["TusStorage", "TusStorageError"]
