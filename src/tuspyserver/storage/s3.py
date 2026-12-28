@@ -269,11 +269,29 @@ class S3Storage(TusStorage):
         if multipart is None:
             # Already finalized: the object itself carries the length.
             return await self._object_size(uid) or 0
-        parts, tail = await self._stored(uid, multipart)
+        stored = await self._stored(uid, multipart)
+        if stored is None:
+            return await self._object_size(uid) or 0
+        parts, tail = stored
         return sum(p["Size"] for p in parts) + len(tail)
 
-    async def _stored(self, uid: str, multipart: _Multipart) -> Tuple[List[Dict], bytes]:
-        parts = await self._parts(uid, multipart.upload_id)
+    async def _stored(
+        self, uid: str, multipart: _Multipart
+    ) -> Optional[Tuple[List[Dict], bytes]]:
+        """Parts and parked bytes, ``None`` if S3 already completed the upload.
+
+        The latter happens when the process died before it could delete the
+        ``.mpu``, which then names a multipart upload that is gone. The object
+        only exists once its upload is complete, so finding it settles that
+        whatever error the store answers with.
+        """
+        try:
+            parts = await self._parts(uid, multipart.upload_id)
+        except Exception:
+            if await self._object_size(uid) is None:
+                raise
+            await self._forget_multipart(uid)
+            return None
         in_parts = sum(p["Size"] for p in parts)
         found = await self._get_with_metadata(self._part_key(uid))
         if found is None:
@@ -303,10 +321,9 @@ class S3Storage(TusStorage):
         end = offset + len(pending)
         try:
             await self._store(uid, offset, pending)
-        except Exception as exc:
-            # The process may have died right after S3 completed the upload,
-            # leaving an ``.mpu`` that points at nothing. All bytes are there.
-            if not _is_not_found(exc) or await self._object_size(uid) != end:
+        except Exception:
+            # Already completed by S3, see ``_stored``. All bytes are there.
+            if await self._object_size(uid) != end:
                 raise
             await self._forget_multipart(uid)
 
@@ -360,7 +377,10 @@ class S3Storage(TusStorage):
         """
         if multipart.part_size is None:
             # Created before the part size was recorded: ask S3.
-            parts, tail = await self._stored(uid, multipart)
+            stored = await self._stored(uid, multipart)
+            if stored is None:
+                return None
+            parts, tail = stored
             if sum(p["Size"] for p in parts) + len(tail) != offset:
                 return None
             number = max((p["PartNumber"] for p in parts), default=0) + 1
@@ -380,7 +400,10 @@ class S3Storage(TusStorage):
 
         # The trailing bytes are the last part, so the 5 MiB floor does not
         # apply to them.
-        parts, tail = await self._stored(uid, multipart)
+        stored = await self._stored(uid, multipart)
+        if stored is None:
+            return
+        parts, tail = stored
         if tail:
             number = max((p["PartNumber"] for p in parts), default=0) + 1
             parts.append(await self._upload_part(uid, upload_id, number, tail))

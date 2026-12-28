@@ -37,6 +37,7 @@ class FakeS3:
         self.calls = []
         self.fail = None  # (op, key suffix, part number or None) -> raise once
         self.after = False  # apply the failing write, then raise
+        self.gone = NotFound("NoSuchUpload")
 
     def _call(self, op, key, number=None, apply=lambda: None):
         self.calls.append(op)
@@ -79,7 +80,7 @@ class FakeS3:
 
     def _parts(self, upload_id):
         if upload_id not in self.uploads:
-            raise NotFound("NoSuchUpload")
+            raise self.gone
         return self.uploads[upload_id]
 
     def upload_part(self, Bucket, Key, PartNumber, UploadId, Body):
@@ -273,10 +274,14 @@ def test_retry_with_another_length(s3, server, retry):
     assert s3.objects[f"tus/{uid}"][0] == payload
 
 
+@pytest.mark.parametrize("error", [NotFound("NoSuchUpload"), RuntimeError("500")])
 @pytest.mark.parametrize("part_left_behind", [True, False])
-@pytest.mark.parametrize("length", [2 * PART, 2 * PART + 17])
-def test_process_killed_right_after_completing(s3, server, length, part_left_behind):
+@pytest.mark.parametrize("length", [PART + 17, 2 * PART, 2 * PART + 17])
+def test_process_killed_right_after_completing(
+    s3, server, length, part_left_behind, error
+):
     """``.mpu`` still names a multipart upload that S3 has already completed."""
+    s3.gone = error
     payload = os.urandom(length)
     uid = server.create(length)
     last = PART
@@ -285,7 +290,8 @@ def test_process_killed_right_after_completing(s3, server, length, part_left_beh
     assert server.patch(uid, last, payload[last:]).status_code == 204
     s3.objects.update(leftovers)
     if part_left_behind and length % PART:
-        s3.objects[f"tus/{uid}.part"] = (payload[2 * PART :], {"tus-end-offset": str(length)})
+        tail = payload[length - length % PART :]
+        s3.objects[f"tus/{uid}.part"] = (tail, {"tus-end-offset": str(length)})
     server.completed.clear()
 
     assert server.offset(uid) == last
