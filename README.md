@@ -6,6 +6,16 @@ A FastAPI router implementing a [tus upload protocol](https://tus.io/) server, w
 
 Only depends on `fastapi>=0.110` and `python>=3.8`.
 
+## Set up with your AI agent
+
+Paste this into your AI agent and let it do the setup:
+
+```text
+Set me up on tuspyserver: https://raw.githubusercontent.com/edihasaj/tuspyserver/main/agent-ready.md
+```
+
+Or open the [agent-ready guide](https://raw.githubusercontent.com/edihasaj/tuspyserver/main/agent-ready.md) directly.
+
 ## Features
 
 * **⏸️ Resumable uploads** via TUS protocol
