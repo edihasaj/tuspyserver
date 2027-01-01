@@ -228,6 +228,37 @@ class TestTusResumePause:
         )
         assert response.status_code == 200
 
+    @pytest.mark.parametrize(
+        "metadata,expected_metadata",
+        [
+            (None, None),
+            ("filename YS50eHQ=", "filename YS50eHQ="),
+            ("filetype dGV4dC9wbGFpbg==", "filetype dGV4dC9wbGFpbg=="),
+            ("name YS50eHQ=", "filename YS50eHQ="),
+            ("type dGV4dC9wbGFpbg==", "filetype dGV4dC9wbGFpbg=="),
+            (
+                "filename YS50eHQ=,filetype dGV4dC9wbGFpbg==",
+                "filename YS50eHQ=, filetype dGV4dC9wbGFpbg==",
+            ),
+        ],
+    )
+    def test_head_with_optional_metadata(
+        self, client: TestClient, metadata: str | None, expected_metadata: str | None
+    ):
+        headers = {"Tus-Resumable": "1.0.0", "Upload-Length": "10"}
+        if metadata is not None:
+            headers["Upload-Metadata"] = metadata
+        response = client.post("/files", headers=headers)
+        assert response.status_code == 201, response.text
+
+        upload_id = response.headers["Location"].rsplit("/", 1)[-1]
+        self.upload_chunk(client, upload_id, b"abc", 0)
+        info = self.get_upload_info(client, upload_id)
+
+        assert info["upload-offset"] == "3"
+        assert info["upload-length"] == "10"
+        assert info.get("upload-metadata") == expected_metadata
+
     def test_resume_after_pause(self, client: TestClient):
         """Test resuming upload after pause (simulated)."""
         # Create a 1MB file
