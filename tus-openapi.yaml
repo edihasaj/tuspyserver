@@ -354,7 +354,9 @@ components:
     UploadMetadata:
       schema:
         type: string
-      description: Upload metadata as key-value pairs
+      description: >-
+        The available filename and filetype as key-value pairs with base64-encoded
+        values. This header is omitted when neither value is available.
 
     UploadExpires:
       schema:

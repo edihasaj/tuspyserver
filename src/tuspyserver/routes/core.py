@@ -93,57 +93,23 @@ def core_routes(router, options):
         if _check_upload_expired(file):
             raise HTTPException(status_code=status.HTTP_410_GONE, detail="Upload expired")
 
-        # encode metadata
-        
-        # For partial uploads (chunks), metadata is optional since they're just data chunks
-        # For regular uploads, metadata with filename and filetype is required
-        if file.info.is_partial:
-            # For partial uploads, try to get metadata but don't require it
-            filename = file.info.metadata.get("filename") or file.info.metadata.get("name")
-            filetype = file.info.metadata.get("filetype") or file.info.metadata.get("type")
-        else:
-            # For non-partial uploads, metadata is required
-            filename = file.info.metadata.get("filename") or file.info.metadata.get("name")
-            if filename is None:
-                error_msg = f"Upload-file.metadata missing required field: filename (metadata: {file.info.metadata})"
-                logger.error(f"HEAD {uuid}: {error_msg}")
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=error_msg,
-                )
-
-            filetype = file.info.metadata.get("filetype") or file.info.metadata.get("type")
-            if filetype is None:
-                error_msg = f"Upload-Metadata missing required field: filetype (metadata: {file.info.metadata})"
-                logger.error(f"HEAD {uuid}: {error_msg}")
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=error_msg,
-                )
+        filename = file.info.metadata.get("filename") or file.info.metadata.get("name")
+        filetype = file.info.metadata.get("filetype") or file.info.metadata.get("type")
 
         def b64(s: str) -> str:
             return base64.b64encode(s.encode("utf-8")).decode("ascii")
 
         # construct response
         response.headers["Tus-Resumable"] = file.options.tus_version
-        
-        # Only include Upload-Metadata header if we have metadata
-        # Partial uploads may not have metadata, which is allowed by the spec
-        if filename and filetype:
-            response.headers["Upload-Metadata"] = (
-                f"filename {b64(filename)}, filetype {b64(filetype)}"
-            )
-        elif filename or filetype:
-            # If we have only one of them, include what we have
-            metadata_parts = []
-            if filename:
-                metadata_parts.append(f"filename {b64(filename)}")
-            if filetype:
-                metadata_parts.append(f"filetype {b64(filetype)}")
-            if metadata_parts:
-                response.headers["Upload-Metadata"] = ", ".join(metadata_parts)
-        # If no metadata at all, we can omit the header (spec allows this for partial uploads)
-        
+
+        metadata_parts = []
+        if filename:
+            metadata_parts.append(f"filename {b64(filename)}")
+        if filetype:
+            metadata_parts.append(f"filetype {b64(filetype)}")
+        if metadata_parts:
+            response.headers["Upload-Metadata"] = ", ".join(metadata_parts)
+
         # Handle deferred length in HEAD response
         if file.info.defer_length:
             response.headers["Upload-Defer-Length"] = "1"
