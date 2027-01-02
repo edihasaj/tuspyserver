@@ -17,29 +17,9 @@ from starlette.requests import ClientDisconnect
 
 from tuspyserver.file import TusUploadFile
 from tuspyserver.lock import LockTimeoutError, acquire_upload_lock
+from tuspyserver.params import parse_upload_expiry
 
 logger = logging.getLogger(__name__)
-
-
-def _expires_datetime(info) -> Optional[datetime.datetime]:
-    """Parse the sidecar ``expires`` value, RFC 7231 or ISO, else None."""
-    if not info.expires:
-        return None
-    if isinstance(info.expires, (int, float)):
-        return datetime.datetime.fromtimestamp(info.expires)
-    if isinstance(info.expires, str):
-        try:
-            from email.utils import parsedate_to_datetime
-
-            return parsedate_to_datetime(info.expires)
-        except (ValueError, TypeError):
-            try:
-                return datetime.datetime.fromisoformat(
-                    info.expires.replace("Z", "+00:00")
-                )
-            except (ValueError, AttributeError):
-                return None
-    return None
 
 
 async def _storage_request_chunks(
@@ -72,7 +52,7 @@ async def _storage_request_chunks(
         if info is None:
             raise HTTPException(status_code=404, detail="Upload not found")
 
-        expires_dt = _expires_datetime(info)
+        expires_dt = parse_upload_expiry(info.expires)
         if expires_dt is not None:
             now = (
                 datetime.datetime.now(expires_dt.tzinfo)
