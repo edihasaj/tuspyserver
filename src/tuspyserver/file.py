@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from tuspyserver.info import TusUploadInfo
-from tuspyserver.params import TusUploadParams
+from tuspyserver.params import TusUploadParams, parse_upload_expiry
 
 
 def _validate_uid_within_dir(files_dir: str, uid: str) -> None:
@@ -176,14 +176,15 @@ def list_files(options: TusRouterOptions) -> List[str]:
     return [f for f in os.listdir(options.files_dir) if len(f) == 32]
 
 
-def gc_files(options: TusRouterOptions):
+def gc_files(options: TusRouterOptions) -> None:
+    """Delete local uploads whose stored expiry date has passed."""
     for uid in list_files(options):
         file = TusUploadFile(uid=uid, options=options)
-        if (
-            file.info is not None
-            and file.info.expires
-            and isinstance(file.info.expires, str)
-            and datetime.datetime.fromisoformat(file.info.expires)
-            < datetime.datetime.now()
+        info = file.info
+        if info is None or not isinstance(info.expires, str):
+            continue
+        expires_at = parse_upload_expiry(info.expires)
+        if expires_at is not None and expires_at < datetime.datetime.now(
+            expires_at.tzinfo
         ):
             file.delete(uid)
